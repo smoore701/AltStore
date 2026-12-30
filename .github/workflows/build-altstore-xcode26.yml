@@ -1,0 +1,104 @@
+name: Build AltStore Classic (Xcode 26.6 fallback)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    timeout-minutes: 45
+    steps:
+      - name: Check Xcode runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcodebuild -version | grep -E '^Xcode 26\.6([[:space:]]|$)'
+          test "$(uname -m)" = arm64
+
+      - name: Fetch pinned source and reviewed metadata patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init source
+          cd source
+          git remote add origin https://github.com/altstoreio/AltStore.git
+          git fetch --depth=1 origin refs/pull/1926/head
+          test "$(git rev-parse FETCH_HEAD)" = 2f55cf751b9f25c85f30a8e0a03a74978b1797b7
+          git checkout --detach FETCH_HEAD
+          git submodule init
+          git config submodule.Dependencies/AltSign.url https://github.com/Ryanward02/AltSign.git
+          git submodule update --init --recursive
+          test "$(git -C Dependencies/AltSign rev-parse HEAD)" = 49e1bb85c772280cf25bb26233e23dd0787a2dc9
+          git submodule status --recursive
+
+      - name: Repack arm64 curl library
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          lipo Dependencies/libcurl/libcurl.a -thin arm64 -output "$tmp/thin.a"
+          mkdir "$tmp/objects"
+          (cd "$tmp/objects" && ar -x ../thin.a && chmod 644 ./*.o)
+          libtool -static -o Dependencies/libcurl/libcurl.a "$tmp"/objects/*.o
+
+      - name: Compile iOS application without account credentials
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -workspace AltStore.xcworkspace \
+            -scheme AltStore -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-ios \
+            IPHONEOS_DEPLOYMENT_TARGET=17.4 CODE_SIGNING_ALLOWED=NO \
+            build | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Package development IPA for authorized local signing
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$PWD/build-ios/Build/Products/Release-iphoneos/AltStore.app"
+          test -f "$APP/AltStore"
+          mkdir -p "$GITHUB_WORKSPACE/output/Payload"
+          ditto "$APP" "$GITHUB_WORKSPACE/output/Payload/AltStore.app"
+          cd "$GITHUB_WORKSPACE/output"
+          zip -qry AltStore.ipa Payload
+          unzip -tq AltStore.ipa
+          shasum -a 256 AltStore.ipa > SHA256SUMS.txt
+          {
+            echo 'AltStore source: 2f55cf751b9f25c85f30a8e0a03a74978b1797b7 (PR 1926)'
+            echo 'AltSign source: 49e1bb85c772280cf25bb26233e23dd0787a2dc9 (PR 69)'
+            echo 'Experimental build; requires authorized local signing before installation.'
+            xcodebuild -version
+          } > BUILD-INFO.txt
+
+      - name: Upload IPA and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: AltStore-Classic-Xcode-26-6
+          path: |
+            output/AltStore.ipa
+            output/SHA256SUMS.txt
+            output/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload compile log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AltStore-Xcode-26-6-build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
