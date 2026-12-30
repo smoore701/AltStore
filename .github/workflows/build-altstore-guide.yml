@@ -1,0 +1,142 @@
+name: Build AltStore Classic (guide build steps)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check Xcode runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          test "$(uname -m)" = arm64
+
+      - name: Fetch pinned source and reviewed metadata patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init source
+          cd source
+          git remote add origin https://github.com/altstoreio/AltStore.git
+          git fetch --depth=1 origin refs/pull/1926/head
+          test "$(git rev-parse FETCH_HEAD)" = 2f55cf751b9f25c85f30a8e0a03a74978b1797b7
+          git checkout --detach FETCH_HEAD
+          git submodule init
+          git config submodule.Dependencies/AltSign.url https://github.com/Ryanward02/AltSign.git
+          git submodule update --init --recursive
+          test "$(git -C Dependencies/AltSign rev-parse HEAD)" = 49e1bb85c772280cf25bb26233e23dd0787a2dc9
+          git submodule status --recursive
+
+      - name: Apply guide database migration guard
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          db_file = Path("AltStoreCore/Model/DatabaseManager.swift")
+          content = db_file.read_text(encoding="utf-8")
+          old_guard = "guard UserDefaults.shared.requiresAppGroupMigration && Bundle.main.altstoreAppGroup != nil else { return completion(.success(())) }"
+          new_guard = "guard UserDefaults.shared.requiresAppGroupMigration && Bundle.main.altstoreAppGroup != nil && FileManager.default.altstoreSharedDirectory != nil else { return completion(.success(())) }"
+          if content.count(old_guard) != 1:
+              raise SystemExit("Expected database migration guard not found exactly once")
+          db_file.write_text(content.replace(old_guard, new_guard, 1), encoding="utf-8")
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          pbx = Path("AltStore.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+          for duplicate in ("BF088D352501A821008082D9 /* AltSign-Dynamic */,", "D52DD35D2AAA89A600A7F2B6 /* AltSign-Dynamic */,"):
+              if duplicate in pbx:
+                  raise SystemExit("Unexpected duplicate AltSign-Dynamic dependency")
+          PY
+
+      - name: Repack arm64 curl library
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e o && test ! -e thin.a
+          mkdir o
+          lipo Dependencies/libcurl/libcurl.a -thin arm64 -output thin.a
+          (cd o && ar -x ../thin.a && chmod 644 *.o)
+          libtool -static -o Dependencies/libcurl/libcurl.a o/*.o
+          rm -f thin.a
+          rm -r o
+
+      - name: Compile iOS application without account credentials
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -workspace AltStore.xcworkspace \
+            -scheme AltStore -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-ios \
+            IPHONEOS_DEPLOYMENT_TARGET=17.4 CODE_SIGNING_ALLOWED=NO \
+            'OTHER_CFLAGS=$(inherited) -Wno-error=implicit-int-conversion-on-negation' \
+            build | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Apply guide version, ad-hoc sign, and package IPA
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$PWD/build-ios/Build/Products/Release-iphoneos/AltStore.app"
+          test -f "$APP/AltStore"
+          lipo -verify_arch arm64 "$APP/AltStore"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.4" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 76" "$APP/Info.plist"
+          shopt -s nullglob
+          for appex in "$APP"/PlugIns/*.appex; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.3.4" "$appex/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 76" "$appex/Info.plist"
+          done
+          for fw in "$APP"/Frameworks/*; do
+            codesign -f -s - "$fw"
+          done
+          if [[ -d "$APP/PlugIns/AltWidgetExtension.appex" ]]; then
+            codesign -f -s - --entitlements "$PWD/AltWidget/AltWidgetExtension.entitlements" "$APP/PlugIns/AltWidgetExtension.appex"
+          fi
+          codesign -f -s - --entitlements "$PWD/AltStore/AltStore.entitlements" "$APP"
+          codesign --verify --deep --strict "$APP"
+          mkdir -p "$GITHUB_WORKSPACE/output/Payload"
+          ditto "$APP" "$GITHUB_WORKSPACE/output/Payload/AltStore.app"
+          cd "$GITHUB_WORKSPACE/output"
+          zip -qry AltStore.ipa Payload
+          unzip -tq AltStore.ipa
+          shasum -a 256 AltStore.ipa > SHA256SUMS.txt
+          {
+            echo 'AltStore source: 2f55cf751b9f25c85f30a8e0a03a74978b1797b7 (PR 1926)'
+            echo 'AltSign source: 49e1bb85c772280cf25bb26233e23dd0787a2dc9 (PR 69)'
+            echo 'Experimental ad-hoc signed build; requires authorized Apple developer signing before installation.'
+            xcodebuild -version
+          } > BUILD-INFO.txt
+
+      - name: Upload IPA and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: AltStore-Classic-Guide-Build
+          path: |
+            output/AltStore.ipa
+            output/SHA256SUMS.txt
+            output/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload compile log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AltStore-Guide-Build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
